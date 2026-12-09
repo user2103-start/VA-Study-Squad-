@@ -1,30 +1,6 @@
-// api/proxy.js — v4 FINAL
-// Complete API with all discovered endpoints
-// Deploy on Vercel
-//
-// Usage: GET /api/proxy?op=<operation>&<params>
-//
-// Operations:
-//   health          - Service status
-//   batches         - List all batches (19,292)
-//   batch           - Batch detail + subjects
-//   subjects        - Subjects of a batch
-//   tags            - Chapters/tags of a subject
-//   lectures        - Lectures of a subject
-//   dpps            - DPPs of a subject
-//   stream          - HLS stream URL for a lecture
-//   today           - Today's live/scheduled classes
-//   schedule        - Specific schedule detail
-//   announcements   - Batch announcements
-//   all             - One-shot (batch + subjects + tags + lectures)
-//   batch-full      - Complete batch structure
-//   raw             - Any path (advanced)
-//   debug-token     - Decode a token
-//   pdf             - PDF proxy
-//   media           - Video manifest proxy
-//   download-lecture - Video download
-//
-// For full list: GET /api/proxy?op=help
+// api/proxy.js — v6 FINAL
+// FIXED: exercise, notes, today
+// All paths confirmed from actual tokens
 
 const crypto = require('crypto');
 
@@ -65,8 +41,13 @@ function decryptQ(obj) {
   if (!obj || typeof obj.payload !== 'string') return obj;
   try {
     const b64 = obj.payload.replace(/-/g, '+').replace(/_/g, '/');
-    const bytes = Uint8Array.from(Buffer.from(b64, 'base64'));
-    try { return JSON.parse(new TextDecoder().decode(bytes)); } catch {}
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const bytes = Uint8Array.from(Buffer.from(b64 + pad, 'base64'));
+    try {
+      const txt = new TextDecoder().decode(bytes);
+      const parsed = JSON.parse(txt);
+      return parsed;
+    } catch {}
     const dec = new Uint8Array(bytes.length);
     for (let i = 0; i < bytes.length; i++) dec[i] = bytes[i] ^ XOR_KEY[i % XOR_KEY.length];
     return JSON.parse(new TextDecoder().decode(dec));
@@ -120,7 +101,7 @@ function rid() {
   return 'client_' + Math.random().toString(36).substring(2, 12) + Math.random().toString(36).substring(2, 10);
 }
 
-async function upstreamQ(path, timeout = 20000) {
+async function upstreamQ(path, timeout = 30000) {
   const token = encodePath(path);
   let lastErr;
   for (const base of [UPSTREAM_BASE, FALLBACK_BASE]) {
@@ -131,7 +112,10 @@ async function upstreamQ(path, timeout = 20000) {
         signal: AbortSignal.timeout(timeout),
       });
       if (!res.ok) { lastErr = new Error('HTTP ' + res.status); continue; }
-      return decryptQ(await res.json());
+      const text = await res.text();
+      let json;
+      try { json = JSON.parse(text); } catch (e) { lastErr = e; continue; }
+      return decryptQ(json);
     } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error('upstreamQ failed');
@@ -158,23 +142,14 @@ async function upstreamD(payload, timeout = 20000) {
   throw lastErr || new Error('upstreamD failed');
 }
 
-async function upstreamRaw(path, timeout = 15000) {
-  // Direct upstream call (for endpoints that don't use /api/q)
-  const url = UPSTREAM_BASE + path;
-  const res = await fetch(url, {
+async function upstreamStream(params, timeout = 15000) {
+  const qs = new URLSearchParams(params).toString();
+  const res = await fetch(UPSTREAM_BASE + '/api/stream-url?' + qs, {
     headers: { ...COMMON_HEADERS, randomId: rid() },
     signal: AbortSignal.timeout(timeout),
   });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  const ct = (res.headers.get('content-type') || '').toLowerCase();
-  if (ct.includes('application/json')) {
-    const j = await res.json();
-    // Try to decrypt if encrypted
-    if (j.payload) return decryptQ(j);
-    if (j.d) return JSON.parse(decodeD(j.d));
-    return j;
-  }
-  return res;
+  if (!res.ok) throw new Error('stream HTTP ' + res.status);
+  return res.json();
 }
 
 // ---------- mappers ----------
@@ -194,37 +169,24 @@ function mapLecture(l) {
     status: l.status,
     lectureType: l.lectureType,
     videoId: l.videoDetails?._id || null,
+    url: l.url || null,
+    urlType: l.urlType || null,
     teachers: (l.teachers || []).map(t => ({
       name: `${t.firstName || ''} ${t.lastName || ''}`.trim(),
       image: t.imageId ? t.imageId.baseUrl + t.imageId.key : null,
     })),
-    url: l.url || null,
-    urlType: l.urlType || null,
   };
 }
 
 function mapTag(t) {
-  return {
-    id: t._id || t.tagId,
-    name: t.name || t.tag || t.title,
-    slug: t.slug,
-    tagId: t._id || t.tagId,
-    tag: t.slug || t.tag,
-    lectureCount: t.lectureCount,
-  };
+  return { id: t._id || t.tagId, name: t.name || t.tag || t.title, slug: t.slug, tagId: t._id || t.tagId, tag: t.slug || t.tag };
 }
 
 function mapSubject(s) {
   return {
-    id: s._id,
-    name: s.subject,
-    slug: s.slug,
-    tagCount: s.tagCount || 0,
-    lectureCount: s.lectureCount || 0,
-    teachers: (s.teacherIds || []).map(t => ({
-      name: `${t.firstName || ''} ${t.lastName || ''}`.trim(),
-      subject: t.subject,
-    })),
+    id: s._id, name: s.subject, slug: s.slug,
+    tagCount: s.tagCount || 0, lectureCount: s.lectureCount || 0,
+    teachers: (s.teacherIds || []).map(t => ({ name: `${t.firstName || ''} ${t.lastName || ''}`.trim(), subject: t.subject })),
   };
 }
 
@@ -252,38 +214,47 @@ function rateLimit(key) {
   return { ok: true, remaining: RATE_LIMIT - count };
 }
 
-// ---------- help text ----------
+// ---------- help ----------
 function getHelp(baseUrl) {
   return {
-    service: 'civics-proxy-v4',
+    service: 'civics-proxy-v6',
     base_url: baseUrl,
-    note: 'Physics Wallah API proxy — educational use only',
-    endpoints: [
-      { op: 'health', params: [], desc: 'Service status' },
-      { op: 'help', params: [], desc: 'This help' },
-      { op: 'batches', params: ['page?', 'limit?', 'exam?', 'cls?', 'q?'], desc: 'List all batches', example: `${baseUrl}?op=batches&page=1&limit=24` },
-      { op: 'batch', params: ['id'], desc: 'Batch detail + subjects', example: `${baseUrl}?op=batch&id=<batchId>` },
-      { op: 'subjects', params: ['id'], desc: 'Subjects of a batch', example: `${baseUrl}?op=subjects&id=<batchId>` },
-      { op: 'tags', params: ['batchId', 'subjectId'], desc: 'Chapters/tags of a subject', example: `${baseUrl}?op=tags&batchId=X&subjectId=Y` },
-      { op: 'lectures', params: ['batchId', 'subjectId', 'tagId?', 'tag?', 'skip?', 'limit?'], desc: 'Lectures of a subject', example: `${baseUrl}?op=lectures&batchId=X&subjectId=Y&limit=50` },
-      { op: 'dpps', params: ['batchId', 'subjectId', 'page?', 'limit?'], desc: 'DPPs of a subject', example: `${baseUrl}?op=dpps&batchId=X&subjectId=Y` },
-      { op: 'stream', params: ['videoId', 'topicId', 'batchId?', 'subjectId?'], desc: 'HLS stream URL', example: `${baseUrl}?op=stream&videoId=X&topicId=Y` },
-      { op: 'today', params: ['batchId'], desc: "Today's live/scheduled classes", example: `${baseUrl}?op=today&batchId=X` },
-      { op: 'schedule', params: ['batchId', 'subjectId', 'scheduleId'], desc: 'Specific schedule', example: `${baseUrl}?op=schedule&batchId=X&subjectId=Y&scheduleId=Z` },
-      { op: 'announcements', params: ['batchId'], desc: 'Batch announcements', example: `${baseUrl}?op=announcements&batchId=X` },
-      { op: 'all', params: ['batchId', 'subjectId?'], desc: 'One-shot: batch + subjects + tags + lectures', example: `${baseUrl}?op=all&batchId=X` },
-      { op: 'batch-full', params: ['batchId'], desc: 'Complete batch structure', example: `${baseUrl}?op=batch-full&batchId=X` },
-      { op: 'pdf', params: ['t'], desc: 'PDF proxy (t = encoded URL)', example: `${baseUrl}?op=pdf&t=<encoded>` },
-      { op: 'media', params: ['t', 'local?'], desc: 'Video manifest proxy', example: `${baseUrl}?op=media&t=<encoded>&local=1` },
-      { op: 'download-lecture', params: ['streamUrl', 'title'], desc: 'Video download', example: `${baseUrl}?op=download-lecture&streamUrl=<encoded>&title=Lecture.mp4` },
-      { op: 'raw', params: ['path'], desc: 'Any path (advanced)', example: `${baseUrl}?op=raw&path=/v3/batches/<id>/details` },
-      { op: 'debug-token', params: ['t'], desc: 'Decode a token', example: `${baseUrl}?op=debug-token&t=<token>` },
+    ops: [
+      'health', 'help', 'batches', 'batch', 'subjects', 'tags',
+      'lectures', 'dpps', 'exercise', 'notes',
+      'stream', 'today', 'schedule', 'announcements',
+      'all', 'batch-full', 'pdf', 'media', 'download-lecture',
+      'raw', 'debug-token', 'debug-today'
     ],
+    details: {
+      batches: { params: ['page', 'limit', 'exam', 'cls', 'q'], desc: 'List batches' },
+      batch: { params: ['id'], desc: 'Batch detail' },
+      subjects: { params: ['id'], desc: 'Subjects' },
+      tags: { params: ['batchId', 'subjectId'], desc: 'Chapters' },
+      lectures: { params: ['batchId', 'subjectId', 'tagId?', 'tag?', 'skip?', 'limit?'], desc: 'Lectures list' },
+      dpps: { params: ['batchId', 'subjectId'], desc: 'DPP list' },
+      exercise: { params: ['batchId', 'subjectId', 'tagId', 'tag'], desc: 'Exercises (DPP questions)' },
+      notes: { params: ['batchId', 'subjectId', 'scheduleId'], desc: 'Notes/attachments for a lecture' },
+      stream: { params: ['videoId', 'topicId'], desc: 'Video HLS URL' },
+      today: { params: ['batchId'], desc: "Today's classes" },
+      schedule: { params: ['batchId', 'subjectId', 'scheduleId'], desc: 'Schedule detail' },
+      announcements: { params: ['batchId'], desc: 'Announcements' },
+      all: { params: ['batchId', 'subjectId?'], desc: 'Batch + subjects + lectures' },
+      batchFull: { params: ['batchId'], desc: 'Complete batch structure' },
+      pdf: { params: ['t'], desc: 'PDF proxy' },
+      media: { params: ['t', 'local?'], desc: 'HLS manifest proxy' },
+      downloadLecture: { params: ['streamUrl', 'title'], desc: 'Video download' },
+      raw: { params: ['path'], desc: 'Any path (advanced)' },
+      debugToken: { params: ['t'], desc: 'Decode token' },
+      debugToday: { params: ['batchId'], desc: 'Debug today' },
+    },
     quick_ids: {
       nsec_batch: '64d23a31fa04f200188b5699',
       project45_batch: '6b0164724ccb8d05f6644d1d',
       project45_notices: '6b096b6aa0b2b453e623506c',
       project45_maths: '6b020937775ff7934ada5124',
+      project45_maths_triangles_tagId: '6b0d84a6c7145930a22cab10',
+      project45_maths_triangles_tag: 'triangles-724861',
     },
   };
 }
@@ -301,19 +272,10 @@ module.exports = async (req, res) => {
   const baseUrl = `https://${req.headers.host || 'thestudysquad.vercel.app'}/api/proxy`;
 
   if (op === 'health' || !op) {
-    return res.status(200).json({
-      ok: true,
-      service: 'civics-proxy-v4',
-      public_mode: PARTNER_KEYS.size === 0,
-      ops_count: 20,
-      time: new Date().toISOString(),
-      help: `${baseUrl}?op=help`,
-    });
+    return res.status(200).json({ ok: true, service: 'civics-proxy-v6', public_mode: PARTNER_KEYS.size === 0, time: new Date().toISOString() });
   }
 
-  if (op === 'help') {
-    return res.status(200).json(getHelp(baseUrl));
-  }
+  if (op === 'help') return res.status(200).json(getHelp(baseUrl));
 
   if (op === 'debug-token') {
     const t = query.t;
@@ -323,7 +285,6 @@ module.exports = async (req, res) => {
 
   const a = auth(req, query);
   if (!a.ok) return res.status(a.status).json({ error: a.error });
-
   const rl = rateLimit(a.key);
   if (!rl.ok) { res.setHeader('Retry-After', String(rl.retryAfter)); return res.status(429).json({ error: 'Rate limit exceeded' }); }
   res.setHeader('X-RateLimit-Remaining', String(rl.remaining));
@@ -336,10 +297,7 @@ module.exports = async (req, res) => {
       const data = await upstreamD({ op: 'batches_query', page, limit, exam: query.exam || 'all', cls: query.cls || 'all', q: query.q || '' });
       return res.status(200).json({
         total: data.total, filteredTotal: data.filteredTotal, page: data.page, limit: data.limit,
-        items: (data.items || []).map(b => ({
-          id: b.batch_id, name: b.name, byName: b.byName, exam: b.exam, class: b.class,
-          language: b.language, amount: b.amount, photo: b.photo,
-        })),
+        items: (data.items || []).map(b => ({ id: b.batch_id, name: b.name, byName: b.byName, exam: b.exam, class: b.class, language: b.language, amount: b.amount, photo: b.photo })),
       });
     }
 
@@ -349,10 +307,8 @@ module.exports = async (req, res) => {
       if (!/^[a-f0-9]{24}$/.test(id || '')) return res.status(400).json({ error: 'id required' });
       const data = await upstreamQ('/v3/batches/' + id + '/details');
       return res.status(200).json({
-        id: data._id, name: data.batchName, byName: data.byName,
-        exam: data.exam, class: data.class, language: data.language,
-        description: data.description,
-        previewImage: data.config?.previewImageUrl,
+        id: data._id, name: data.batchName, byName: data.byName, exam: data.exam, class: data.class, language: data.language,
+        description: data.description, previewImage: data.config?.previewImageUrl,
         subjects: (data.subjects || []).map(mapSubject),
         config: { isPremium: data.config?.isPremium, enableDpp: data.config?.enableDpp, enableNotes: data.config?.enableNotes },
       });
@@ -369,15 +325,11 @@ module.exports = async (req, res) => {
     // ===== TAGS =====
     if (op === 'tags') {
       const { batchId, subjectId } = query;
-      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) {
-        return res.status(400).json({ error: 'batchId & subjectId required' });
-      }
+      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) return res.status(400).json({ error: 'batchId & subjectId required' });
       const attempts = [
         `/v3/batches/${batchId}/subject/${subjectId}/tags`,
         `/batch-service/v3/batch-subject-schedules/${batchId}/subject/${subjectId}/tags`,
         `/batch-service/v3/batch-subject-tags?batchId=${batchId}&subjectId=${subjectId}`,
-        `/v3/batch-subject-tags/${batchId}/${subjectId}`,
-        `/v3/subjects/${subjectId}/tags`,
       ];
       for (const p of attempts) {
         try {
@@ -388,15 +340,13 @@ module.exports = async (req, res) => {
           }
         } catch {}
       }
-      return res.status(200).json({ count: 0, tags: [], note: 'Tags endpoint not found (use lectures without tagId)' });
+      return res.status(200).json({ count: 0, tags: [] });
     }
 
     // ===== LECTURES =====
     if (op === 'lectures') {
       const { batchId, subjectId, tagId, tag } = query;
-      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) {
-        return res.status(400).json({ error: 'batchId & subjectId required' });
-      }
+      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) return res.status(400).json({ error: 'batchId & subjectId required' });
       const skip = Math.max(0, parseInt(query.skip) || 0);
       const limit = Math.min(100, Math.max(1, parseInt(query.limit) || 50));
       let p = `/batch-service/v3/batch-subject-schedules/${batchId}/subject/${subjectId}/contents?skip=${skip}&limit=${limit}&contentType=LECTURES`;
@@ -404,20 +354,13 @@ module.exports = async (req, res) => {
       if (tag) p += `&tag=${encodeURIComponent(tag)}`;
       const data = await upstreamQ(p);
       const arr = Array.isArray(data) ? data : (data?.items || []);
-      return res.status(200).json({
-        count: arr.length,
-        tagId: tagId || null,
-        tag: tag || null,
-        lectures: arr.map(mapLecture),
-      });
+      return res.status(200).json({ count: arr.length, tagId: tagId || null, tag: tag || null, lectures: arr.map(mapLecture) });
     }
 
     // ===== DPPS =====
     if (op === 'dpps') {
       const { batchId, subjectId } = query;
-      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) {
-        return res.status(400).json({ error: 'batchId & subjectId required' });
-      }
+      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) return res.status(400).json({ error: 'batchId & subjectId required' });
       const page = Math.max(1, parseInt(query.page) || 1);
       const limit = Math.min(100, Math.max(1, parseInt(query.limit) || 20));
       const data = await upstreamQ(`/v3/test-service/tests/new-dpp-list?page=${page}&batchId=${batchId}&batchSubjectId=${subjectId}&dppType=ALL&limit=${limit}`);
@@ -434,6 +377,87 @@ module.exports = async (req, res) => {
       });
     }
 
+    // ===== EXERCISE (FIXED) =====
+    if (op === 'exercise') {
+      const { batchId, subjectId, tagId, tag } = query;
+      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) {
+        return res.status(400).json({ error: 'batchId & subjectId required' });
+      }
+      const skip = Math.max(0, parseInt(query.skip) || 0);
+      const limit = Math.min(100, Math.max(1, parseInt(query.limit) || 50));
+      let p = `/batch-service/v3/batch-subject-schedules/${batchId}/subject/${subjectId}/contents?skip=${skip}&limit=${limit}&contentType=exercises`;
+      if (tagId) p += `&tagId=${encodeURIComponent(tagId)}`;
+      if (tag) p += `&tag=${encodeURIComponent(tag)}`;
+      const data = await upstreamQ(p);
+      const arr = Array.isArray(data) ? data : (data?.items || []);
+      return res.status(200).json({
+        count: arr.length,
+        tagId: tagId || null,
+        tag: tag || null,
+        exercises: arr.map(e => ({
+          id: e._id,
+          title: e.topic || e.title || e.name,
+          date: e.date,
+          startTime: e.startTime,
+          endTime: e.endTime,
+          status: e.status,
+          isFree: !!e.isFree,
+          isLocked: !!e.isLocked,
+          isDPPNotes: !!e.isDPPNotes,
+          exerciseIds: (e.exerciseIds || []).map(ex => ({
+            type: ex.type,
+            title: ex.title,
+            slug: ex.slug,
+            content: (ex.content || []).map(c => ({
+              exerciseId: c.exerciseId,
+              totalQuestions: c.exerciseDetails?.totalQuestions,
+              totalMarks: c.exerciseDetails?.totalMarks,
+            })),
+          })),
+        })),
+      });
+    }
+
+    // ===== NOTES (FIXED) =====
+    if (op === 'notes') {
+      const { batchId, subjectId, scheduleId } = query;
+      if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '') || !scheduleId) {
+        return res.status(400).json({ error: 'batchId, subjectId, scheduleId required' });
+      }
+      const data = await upstreamQ(`/v1/batches/${batchId}/subject/${subjectId}/schedule/${scheduleId}`);
+      // Extract attachments/notes
+      const notes = [];
+      if (data.hasAttachment && data.attachments) {
+        for (const a of data.attachments) {
+          notes.push({
+            id: a._id,
+            title: a.name || a.title,
+            url: a.baseUrl && a.key ? a.baseUrl + a.key : a.url,
+            type: a.type || 'pdf',
+            size: a.size,
+          });
+        }
+      }
+      if (data.notes) {
+        for (const n of data.notes) {
+          notes.push({
+            id: n._id,
+            title: n.name || n.title,
+            url: n.baseUrl && n.key ? n.baseUrl + n.key : n.url,
+            type: n.type || 'pdf',
+          });
+        }
+      }
+      return res.status(200).json({
+        scheduleId,
+        topic: data.topic || data.title,
+        hasAttachment: !!data.hasAttachment,
+        noteCount: notes.length,
+        notes,
+        raw: data,
+      });
+    }
+
     // ===== STREAM =====
     if (op === 'stream') {
       const { videoId, topicId, batchId, subjectId } = query;
@@ -441,30 +465,36 @@ module.exports = async (req, res) => {
       const params = { videoId, topicId, fresh: '1' };
       if (batchId) params.batchId = batchId;
       if (subjectId) params.subjectId = subjectId;
-      const qs = new URLSearchParams(params).toString();
-      const res2 = await fetch(UPSTREAM_BASE + '/api/stream-url?' + qs, {
-        headers: { ...COMMON_HEADERS, randomId: rid() },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res2.ok) throw new Error('stream HTTP ' + res2.status);
-      const data = await res2.json();
+      const data = await upstreamStream(params);
       if (data.success && data.data?.hlsUrl) {
         return res.status(200).json({ success: true, streamUrl: UPSTREAM_BASE + data.data.hlsUrl, isHls: true });
       }
       return res.status(200).json(data);
     }
 
-    // ===== TODAY =====
+    // ===== TODAY (FIXED) =====
     if (op === 'today') {
       const { batchId } = query;
       if (!/^[a-f0-9]{24}$/.test(batchId || '')) return res.status(400).json({ error: 'batchId required' });
-      try {
-        const data = await upstreamQ('/v2/batches/' + batchId + '/today-classes');
-        const arr = Array.isArray(data) ? data : (data.items || data.classes || []);
-        return res.status(200).json({ count: arr.length, classes: arr.map(mapLecture) });
-      } catch (e) {
-        return res.status(200).json({ count: 0, classes: [], error: e.message });
-      }
+      const data = await upstreamQ('/v2/batches/' + batchId + '/today-classes');
+      const arr = Array.isArray(data) ? data : (data?.items || data?.classes || []);
+      return res.status(200).json({
+        count: arr.length,
+        classes: arr.map(mapLecture),
+      });
+    }
+
+    // ===== DEBUG TODAY =====
+    if (op === 'debug-today') {
+      const { batchId } = query;
+      if (!batchId) return res.status(400).json({ error: 'batchId required' });
+      const data = await upstreamQ('/v2/batches/' + batchId + '/today-classes');
+      return res.status(200).json({
+        dataType: Array.isArray(data) ? 'array' : typeof data,
+        dataLength: Array.isArray(data) ? data.length : null,
+        dataKeys: data && typeof data === 'object' && !Array.isArray(data) ? Object.keys(data) : null,
+        preview: JSON.stringify(data).slice(0, 3000),
+      });
     }
 
     // ===== SCHEDULE =====
@@ -484,8 +514,6 @@ module.exports = async (req, res) => {
       const attempts = [
         `/v2/batches/${batchId}/announcements`,
         `/v3/batches/${batchId}/announcements`,
-        `/batch-service/v3/batches/${batchId}/announcements`,
-        `/v3/batches/${batchId}/notice`,
       ];
       for (const p of attempts) {
         try {
@@ -495,15 +523,14 @@ module.exports = async (req, res) => {
             return res.status(200).json({
               source: p, count: arr.length,
               announcements: arr.map(a => ({
-                id: a._id, title: a.title || a.name, content: a.content || a.description || a.message,
+                id: a._id, title: a.title || a.name, content: a.content || a.description,
                 date: a.createdAt || a.date,
-                image: a.imageId ? (a.imageId.baseUrl + a.imageId.key) : null,
               })),
             });
           }
         } catch {}
       }
-      return res.status(200).json({ count: 0, announcements: [], note: 'No endpoint found' });
+      return res.status(200).json({ count: 0, announcements: [] });
     }
 
     // ===== PDF =====
@@ -511,15 +538,11 @@ module.exports = async (req, res) => {
       const t = query.t;
       if (!t) return res.status(400).json({ error: 't required' });
       const res2 = await fetch(UPSTREAM_BASE + '/api/pdf?t=' + encodeURIComponent(t) + '&filename=document.pdf', {
-        headers: COMMON_HEADERS,
-        signal: AbortSignal.timeout(20000),
+        headers: COMMON_HEADERS, signal: AbortSignal.timeout(20000),
       });
       if (!res2.ok) throw new Error('PDF HTTP ' + res2.status);
-      const ct = res2.headers.get('content-type') || 'application/pdf';
-      res.setHeader('Content-Type', ct);
-      res.setHeader('Content-Disposition', 'inline; filename="document.pdf"');
-      const buf = await res2.arrayBuffer();
-      return res.status(200).send(Buffer.from(buf));
+      res.setHeader('Content-Type', res2.headers.get('content-type') || 'application/pdf');
+      return res.status(200).send(Buffer.from(await res2.arrayBuffer()));
     }
 
     // ===== MEDIA =====
@@ -528,14 +551,11 @@ module.exports = async (req, res) => {
       if (!t) return res.status(400).json({ error: 't required' });
       const local = query.local ? '&local=1' : '';
       const res2 = await fetch(UPSTREAM_BASE + '/api/m?t=' + encodeURIComponent(t) + local, {
-        headers: COMMON_HEADERS,
-        signal: AbortSignal.timeout(20000),
+        headers: COMMON_HEADERS, signal: AbortSignal.timeout(20000),
       });
       if (!res2.ok) throw new Error('Media HTTP ' + res2.status);
-      const ct = res2.headers.get('content-type') || 'application/vnd.apple.mpegurl';
-      res.setHeader('Content-Type', ct);
-      const buf = await res2.arrayBuffer();
-      return res.status(200).send(Buffer.from(buf));
+      res.setHeader('Content-Type', res2.headers.get('content-type') || 'application/vnd.apple.mpegurl');
+      return res.status(200).send(Buffer.from(await res2.arrayBuffer()));
     }
 
     // ===== DOWNLOAD LECTURE =====
@@ -544,14 +564,12 @@ module.exports = async (req, res) => {
       if (!streamUrl) return res.status(400).json({ error: 'streamUrl required' });
       const fn = title || 'lecture.mp4';
       const res2 = await fetch(UPSTREAM_BASE + '/api/download-lecture?streamUrl=' + encodeURIComponent(streamUrl) + '&title=' + encodeURIComponent(fn), {
-        headers: COMMON_HEADERS,
-        signal: AbortSignal.timeout(60000),
+        headers: COMMON_HEADERS, signal: AbortSignal.timeout(120000),
       });
       if (!res2.ok) throw new Error('Download HTTP ' + res2.status);
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('Content-Disposition', `attachment; filename="${fn}"`);
-      const buf = await res2.arrayBuffer();
-      return res.status(200).send(Buffer.from(buf));
+      return res.status(200).send(Buffer.from(await res2.arrayBuffer()));
     }
 
     // ===== ALL =====
@@ -586,8 +604,7 @@ module.exports = async (req, res) => {
         try {
           const p = `/batch-service/v3/batch-subject-schedules/${batchId}/subject/${s.id}/contents?skip=0&limit=50&contentType=LECTURES`;
           const data = await upstreamQ(p);
-          const lectures = (Array.isArray(data) ? data : (data?.items || [])).map(mapLecture);
-          detailed.push({ subject: s, lectures });
+          detailed.push({ subject: s, lectures: (Array.isArray(data) ? data : (data?.items || [])).map(mapLecture) });
         } catch {
           detailed.push({ subject: s, lectures: [] });
         }
@@ -607,10 +624,7 @@ module.exports = async (req, res) => {
       return res.status(200).json(data);
     }
 
-    return res.status(400).json({
-      error: 'Unknown op',
-      help: `${baseUrl}?op=help`,
-    });
+    return res.status(400).json({ error: 'Unknown op', help: `${baseUrl}?op=help` });
   } catch (e) {
     console.error('[proxy] error:', e);
     return res.status(500).json({ error: 'Internal error', message: e.message });
