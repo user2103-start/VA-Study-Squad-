@@ -1,5 +1,5 @@
-// api/proxy.js — v8 FINAL
-// Complete API with manual decrypt for all endpoints
+// api/proxy.js — v9 FINAL
+// Fixed: Buffer-based encryption (Vercel compatible), debug-today, all endpoints
 
 const crypto = require('crypto');
 
@@ -12,49 +12,47 @@ const PARTNER_KEYS = new Set((process.env.PARTNER_KEYS || '').split(',').map(k =
 const RATE_LIMIT = parseInt(process.env.RATE_LIMIT_PER_MIN || '60', 10);
 const rateStore = new Map();
 
-// ---------- crypto ----------
-const XOR_KEY = new TextEncoder().encode('ns-v4-shield-9f2a');
+// ---------- crypto (Buffer-based, Vercel safe) ----------
+const XOR_KEY = Buffer.from('ns-v4-shield-9f2a', 'utf8');
 const D_KEY = [95, 58, 140, 30, 123, 77, 146, 110];
 
 function encodePath(path) {
-  const t = new TextEncoder().encode(JSON.stringify({ path }));
-  const n = new Uint8Array(t.length);
+  const t = Buffer.from(JSON.stringify({ path }), 'utf8');
+  const n = Buffer.alloc(t.length);
   for (let i = 0; i < t.length; i++) n[i] = t[i] ^ XOR_KEY[i % XOR_KEY.length];
-  let r = '';
-  for (let i = 0; i < n.length; i++) r += String.fromCharCode(n[i]);
-  return Buffer.from(r, 'binary').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return n.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function decodePath(token) {
   try {
     const b64 = token.replace(/-/g, '+').replace(/_/g, '/');
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
-    const bytes = Uint8Array.from(Buffer.from(b64 + pad, 'base64'));
-    const dec = new Uint8Array(bytes.length);
+    const bytes = Buffer.from(b64 + pad, 'base64');
+    const dec = Buffer.alloc(bytes.length);
     for (let i = 0; i < bytes.length; i++) dec[i] = bytes[i] ^ XOR_KEY[i % XOR_KEY.length];
-    return JSON.parse(new TextDecoder().decode(dec));
+    return JSON.parse(dec.toString('utf8'));
   } catch { return null; }
 }
 
-// Direct decrypt — no nested try/catch, guaranteed
+// Direct payload decrypt — Buffer-based (Vercel safe)
 function decryptPayload(payload) {
   if (!payload || typeof payload !== 'string') return null;
   try {
     const b64 = payload.replace(/-/g, '+').replace(/_/g, '/');
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
-    const bytes = Uint8Array.from(Buffer.from(b64 + pad, 'base64'));
+    const bytes = Buffer.from(b64 + pad, 'base64');
     
     // Try plain JSON first
     try {
-      return JSON.parse(new TextDecoder().decode(bytes));
+      return JSON.parse(bytes.toString('utf8'));
     } catch {}
     
     // XOR fallback
-    const dec = new Uint8Array(bytes.length);
+    const dec = Buffer.alloc(bytes.length);
     for (let i = 0; i < bytes.length; i++) dec[i] = bytes[i] ^ XOR_KEY[i % XOR_KEY.length];
-    return JSON.parse(new TextDecoder().decode(dec));
+    return JSON.parse(dec.toString('utf8'));
   } catch (e) {
-    console.error('[decrypt] failed:', e.message);
+    console.error('[decryptPayload] failed:', e.message);
     return null;
   }
 }
@@ -66,12 +64,15 @@ function decryptQ(obj) {
 }
 
 function encodeD(obj) {
-  const t = new TextEncoder().encode(JSON.stringify(obj));
+  const t = Buffer.from(JSON.stringify(obj), 'utf8');
   const nonce = crypto.randomBytes(4);
-  const r = new Uint8Array(5 + t.length);
-  r[0] = 167; r[1] = nonce[0]; r[2] = nonce[1]; r[3] = nonce[2]; r[4] = nonce[3];
-  for (let i = 0; i < t.length; i++) r[5 + i] = t[i] ^ D_KEY[(i + nonce[i & 3]) & 7] ^ nonce[(i + 1) & 3] ^ ((i * 13) & 255);
-  return Buffer.from(r).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const r = Buffer.alloc(5 + t.length);
+  r[0] = 167;
+  r[1] = nonce[0]; r[2] = nonce[1]; r[3] = nonce[2]; r[4] = nonce[3];
+  for (let i = 0; i < t.length; i++) {
+    r[5 + i] = t[i] ^ D_KEY[(i + nonce[i & 3]) & 7] ^ nonce[(i + 1) & 3] ^ ((i * 13) & 255);
+  }
+  return r.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function decodeD(enc) {
@@ -79,22 +80,24 @@ function decodeD(enc) {
   if (!t) return '';
   if (t.length % 2 === 0 && /^[0-9a-f]+$/i.test(t)) {
     const bytes = Buffer.from(t, 'hex');
-    const out = new Uint8Array(bytes.length);
+    const out = Buffer.alloc(bytes.length);
     for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] ^ D_KEY[i % D_KEY.length];
-    return new TextDecoder().decode(out);
+    return out.toString('utf8');
   }
   const b64 = t.replace(/-/g, '+').replace(/_/g, '/');
   const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
   const n = Buffer.from(b64 + pad, 'base64');
   if (n.length >= 5 && n[0] === 167) {
     const nonce = [n[1], n[2], n[3], n[4]];
-    const out = new Uint8Array(n.length - 5);
-    for (let i = 0; i < out.length; i++) out[i] = n[5 + i] ^ D_KEY[(i + nonce[i & 3]) & 7] ^ nonce[(i + 1) & 3] ^ ((i * 13) & 255);
-    return new TextDecoder().decode(out);
+    const out = Buffer.alloc(n.length - 5);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = n[5 + i] ^ D_KEY[(i + nonce[i & 3]) & 7] ^ nonce[(i + 1) & 3] ^ ((i * 13) & 255);
+    }
+    return out.toString('utf8');
   }
-  const out = new Uint8Array(n.length);
+  const out = Buffer.alloc(n.length);
   for (let i = 0; i < n.length; i++) out[i] = n[i] ^ D_KEY[i % D_KEY.length];
-  return new TextDecoder().decode(out);
+  return out.toString('utf8');
 }
 
 // ---------- upstream ----------
@@ -112,7 +115,7 @@ function rid() {
   return 'client_' + Math.random().toString(36).substring(2, 12) + Math.random().toString(36).substring(2, 10);
 }
 
-// Direct fetch + decrypt — no upstreamQ dependency
+// Direct fetch + decrypt — no nested try/catch
 async function fetchAndDecrypt(path, timeout = 30000) {
   const token = encodePath(path);
   let lastErr;
@@ -125,16 +128,22 @@ async function fetchAndDecrypt(path, timeout = 30000) {
       });
       if (!res.ok) { lastErr = new Error('HTTP ' + res.status); continue; }
       const text = await res.text();
+      
       let json;
       try { json = JSON.parse(text); } catch (e) { lastErr = e; continue; }
       
-      // Direct decrypt
       if (json.payload) {
         const decrypted = decryptPayload(json.payload);
         if (decrypted !== null) return decrypted;
+        console.error('[fetchAndDecrypt] decryptPayload returned null for', path, 'payload length:', json.payload.length);
+        lastErr = new Error('Decryption failed');
+        continue;
       }
       return json;
-    } catch (e) { lastErr = e; }
+    } catch (e) { 
+      console.error('[fetchAndDecrypt] Error:', e.message);
+      lastErr = e; 
+    }
   }
   throw lastErr || new Error('fetchAndDecrypt failed');
 }
@@ -219,9 +228,9 @@ function rateLimit(key) {
 // ---------- help ----------
 function getHelp(baseUrl) {
   return {
-    service: 'civics-proxy-v8',
+    service: 'civics-proxy-v9',
     base_url: baseUrl,
-    note: 'All endpoints with direct decrypt. No nested try/catch bugs.',
+    note: 'All endpoints. Buffer-based crypto for Vercel compatibility.',
     endpoints: {
       batches: {
         list: `?op=batches&page=1&limit=24&exam=all&cls=all&q=`,
@@ -232,11 +241,11 @@ function getHelp(baseUrl) {
       },
       subjects: {
         list: `?op=subjects&id={batchId}`,
-        topics: `?op=topics&batchId={batchId}&subjectId={subjectId}&page=1&limit=50`,
+        topics: `?op=topics&batchId={batchId}&subjectId={subjectId}`,
         units: `?op=topics&batchId={batchId}&subjectId={subjectId}&batchTagType=UNITS`,
       },
       content: {
-        lectures: `?op=lectures&batchId={batchId}&subjectId={subjectId}&limit=50`,
+        lectures: `?op=lectures&batchId={batchId}&subjectId={subjectId}`,
         lectures_by_tag: `?op=lectures&batchId={batchId}&subjectId={subjectId}&tagId={tagId}&tag={tag}`,
         contents: `?op=contents&batchId={batchId}&subjectId={subjectId}&contentType={contentType}`,
         notes: `?op=notes&batchId={batchId}&subjectId={subjectId}&scheduleId={scheduleId}`,
@@ -257,6 +266,8 @@ function getHelp(baseUrl) {
       advanced: {
         raw: `?op=raw&path={path}`,
         debug_token: `?op=debug-token&t={token}`,
+        debug_today: `?op=debug-today&batchId={batchId}`,
+        debug_env: `?op=debug-env`,
       },
     },
     content_types: ['LECTURES', 'NOTES', 'DPP_PDF', 'DPP_VIDEOS', 'DPP_QUIZ', 'exercises'],
@@ -283,15 +294,87 @@ module.exports = async (req, res) => {
   const baseUrl = `https://${req.headers.host || 'thestudysquad.vercel.app'}/api/proxy`;
 
   if (op === 'health' || !op) {
-    return res.status(200).json({ ok: true, service: 'civics-proxy-v8', public_mode: PARTNER_KEYS.size === 0, time: new Date().toISOString() });
+    return res.status(200).json({ ok: true, service: 'civics-proxy-v9', public_mode: PARTNER_KEYS.size === 0, time: new Date().toISOString() });
   }
 
   if (op === 'help') return res.status(200).json(getHelp(baseUrl));
 
+  // ===== DEBUG ENV (no auth) =====
+  if (op === 'debug-env') {
+    return res.status(200).json({
+      nodeVersion: process.version,
+      hasTextDecoder: typeof TextDecoder !== 'undefined',
+      hasTextEncoder: typeof TextEncoder !== 'undefined',
+      hasBuffer: typeof Buffer !== 'undefined',
+      hasFetch: typeof fetch !== 'undefined',
+      hasCrypto: typeof crypto !== 'undefined',
+      runtime: process.env.VERCEL ? 'vercel' : 'local',
+      region: process.env.VERCEL_REGION || 'unknown',
+    });
+  }
+
+  // ===== DEBUG TOKEN (no auth) =====
   if (op === 'debug-token') {
     const t = query.t;
     if (!t) return res.status(400).json({ error: 't required' });
     return res.status(200).json({ decoded: decodePath(t) });
+  }
+
+  // ===== DEBUG TODAY (no auth) =====
+  if (op === 'debug-today') {
+    const { batchId } = query;
+    if (!batchId) return res.status(400).json({ error: 'batchId required' });
+    
+    const path = '/v2/batches/' + batchId + '/today-classes';
+    const token = encodePath(path);
+    const url2 = UPSTREAM_BASE + '/api/q?t=' + encodeURIComponent(token);
+    
+    try {
+      const res2 = await fetch(url2, {
+        headers: { ...COMMON_HEADERS, randomId: rid() },
+        signal: AbortSignal.timeout(20000),
+      });
+      
+      const text = await res2.text();
+      let json;
+      try { json = JSON.parse(text); } catch (e) {
+        return res.status(200).json({ stage: 'json_parse_failed', error: e.message, textPreview: text.slice(0, 500) });
+      }
+      
+      const payload = json.payload || '';
+      
+      let plainResult = null, plainError = null;
+      try {
+        const b64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+        const bytes = Buffer.from(b64 + pad, 'base64');
+        plainResult = JSON.parse(bytes.toString('utf8'));
+      } catch (e) { plainError = e.message; }
+      
+      let xorResult = null, xorError = null;
+      try {
+        const b64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+        const bytes = Buffer.from(b64 + pad, 'base64');
+        const dec = Buffer.alloc(bytes.length);
+        for (let i = 0; i < bytes.length; i++) dec[i] = bytes[i] ^ XOR_KEY[i % XOR_KEY.length];
+        xorResult = JSON.parse(dec.toString('utf8'));
+      } catch (e) { xorError = e.message; }
+      
+      return res.status(200).json({
+        upstreamStatus: res2.status,
+        textLength: text.length,
+        payloadLength: payload.length,
+        payloadPreview: payload.slice(0, 100),
+        plainResult: plainResult ? (Array.isArray(plainResult) ? 'array[' + plainResult.length + ']' : typeof plainResult) : null,
+        plainError,
+        xorResult: xorResult ? (Array.isArray(xorResult) ? 'array[' + xorResult.length + ']' : typeof xorResult) : null,
+        xorError,
+        xorFirstItem: xorResult && Array.isArray(xorResult) && xorResult.length > 0 ? JSON.stringify(xorResult[0]).slice(0, 300) : null,
+      });
+    } catch (e) {
+      return res.status(500).json({ error: e.message, stack: e.stack });
+    }
   }
 
   const a = auth(req, query);
@@ -345,19 +428,38 @@ module.exports = async (req, res) => {
       return res.status(200).json(data);
     }
 
-    // ===== TODAY (FIXED — direct decrypt) =====
+    // ===== TODAY (FIXED — direct fetch) =====
     if (op === 'today') {
       const { batchId } = query;
       if (!/^[a-f0-9]{24}$/.test(batchId || '')) return res.status(400).json({ error: 'batchId required' });
       
-      const data = await fetchAndDecrypt('/v2/batches/' + batchId + '/today-classes');
-      const arr = Array.isArray(data) ? data : (data?.items || data?.classes || []);
-      
-      return res.status(200).json({
-        count: arr.length,
-        classes: arr.map(mapLecture),
-        _debug: { dataType: Array.isArray(data) ? 'array' : typeof data },
-      });
+      try {
+        const path = '/v2/batches/' + batchId + '/today-classes';
+        const token = encodePath(path);
+        const url2 = UPSTREAM_BASE + '/api/q?t=' + encodeURIComponent(token);
+        
+        const res2 = await fetch(url2, {
+          headers: { ...COMMON_HEADERS, randomId: rid() },
+          signal: AbortSignal.timeout(20000),
+        });
+        
+        if (!res2.ok) throw new Error('HTTP ' + res2.status);
+        
+        const text = await res2.text();
+        const json = JSON.parse(text);
+        const decrypted = decryptPayload(json.payload);
+        
+        if (!Array.isArray(decrypted)) {
+          throw new Error('Decrypted data is not array: ' + typeof decrypted);
+        }
+        
+        return res.status(200).json({
+          count: decrypted.length,
+          classes: decrypted.map(mapLecture),
+        });
+      } catch (e) {
+        return res.status(500).json({ error: e.message, stack: e.stack });
+      }
     }
 
     // ===== SCHEDULE =====
@@ -379,8 +481,8 @@ module.exports = async (req, res) => {
       const data = await fetchAndDecrypt(`/v1/batches/${batchId}/subject/${subjectId}/schedule/${scheduleId}`);
       const notes = [];
       if (data.attachments) {
-        for (const a of data.attachments) {
-          notes.push({ id: a._id, title: a.name || a.title, url: a.baseUrl && a.key ? a.baseUrl + a.key : a.url, type: a.type || 'pdf' });
+        for (const att of data.attachments) {
+          notes.push({ id: att._id, title: att.name || att.title, url: att.baseUrl && att.key ? att.baseUrl + att.key : att.url, type: att.type || 'pdf' });
         }
       }
       return res.status(200).json({ scheduleId, topic: data.topic || data.title, hasAttachment: !!data.hasAttachment, noteCount: notes.length, notes });
@@ -400,7 +502,7 @@ module.exports = async (req, res) => {
       return res.status(200).json({ count: arr.length, tagId: tagId || null, tag: tag || null, lectures: arr.map(mapLecture) });
     }
 
-    // ===== CONTENTS (generic) =====
+    // ===== CONTENTS =====
     if (op === 'contents') {
       const { batchId, subjectId, contentType = 'LECTURES', tagId, tag } = query;
       if (!/^[a-f0-9]{24}$/.test(batchId || '') || !/^[a-f0-9]{24}$/.test(subjectId || '')) return res.status(400).json({ error: 'batchId & subjectId required' });
@@ -468,7 +570,6 @@ module.exports = async (req, res) => {
         `/v3/test-service/tests/${testId}/questions`,
         `/v2/tests/${testId}/questions`,
         `/v1/tests/${testId}/questions`,
-        `/test-service/v1/tests/${testId}/questions`,
       ];
       for (const p of attempts) {
         try {
@@ -508,7 +609,6 @@ module.exports = async (req, res) => {
       const attempts = [
         `/v1/batches/${batchId}/announcements`,
         `/v2/batches/${batchId}/announcements`,
-        `/v3/batches/${batchId}/announcements`,
       ];
       for (const p of attempts) {
         try {
